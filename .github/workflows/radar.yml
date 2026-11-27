@@ -1,0 +1,51 @@
+name: Radar
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Faqat JSON chiqarish (Workerga yubormaslik)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: radar
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  radar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Radar skanerlash va ingest
+        run: npm run radar
+        env:
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          INTERNAL_API_SECRET: ${{ secrets.INTERNAL_API_SECRET }}
+          GITHUB_TOKEN: ${{ secrets.RADAR_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          AI_BASE_URL: ${{ secrets.AI_BASE_URL }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_MODEL: ${{ secrets.AI_MODEL }}
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+          JINA_API_KEY: ${{ secrets.JINA_API_KEY }}
+          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          APIFY_TASK_ID: ${{ vars.APIFY_TASK_ID }}
+          APIFY_SOURCE_TYPE: ${{ vars.APIFY_SOURCE_TYPE }}
+          RADAR_WEB_URLS: ${{ vars.RADAR_WEB_URLS }}
+          RADAR_GITHUB_TOPICS: ${{ vars.RADAR_GITHUB_TOPICS }}
+          RADAR_YOUTUBE_QUERIES: ${{ vars.RADAR_YOUTUBE_QUERIES }}
+          RADAR_MAX_ITEMS: ${{ vars.RADAR_MAX_ITEMS }}
+          RADAR_PRUNE_DAYS: ${{ vars.RADAR_PRUNE_DAYS }}
+          RADAR_STARS_MAX_PAGES: ${{ vars.RADAR_STARS_MAX_PAGES }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}

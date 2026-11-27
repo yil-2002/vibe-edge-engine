@@ -1,0 +1,11 @@
+node_modules/
+.wrangler/
+.dev.vars
+.env
+dist/
+.env*
+*.session
+*.session-journal
+*.key
+*.pem
+!.dev.vars.example

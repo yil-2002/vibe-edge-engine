@@ -1,0 +1,37 @@
+name = "vibe-edge-engine"
+main = "src/index.ts"
+compatibility_date = "2025-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Resurs ID lari yo'q: `wrangler deploy` ularni nomi bo'yicha topadi yoki avtomatik yaratadi
+# va ID larni shu faylga o'zi yozib qo'yadi (automatic provisioning).
+
+[[d1_databases]]
+binding = "DB"
+database_name = "vibe-edge-db"
+database_id = "8c193d59-f5ac-4387-ac52-3ed35d9212b3"
+migrations_dir = "migrations"
+
+[[kv_namespaces]]
+binding = "ALBUM_KV"
+id = "43024a4e0f634277ad17c59713b9300e"
+
+[[r2_buckets]]
+binding = "STORAGE"
+bucket_name = "vibe-edge-storage"
+
+[[vectorize]]
+binding = "VECTOR_INDEX"
+index_name = "vibe-edge-index"
+
+[ai]
+binding = "AI"
+
+[observability]
+enabled = true
+
+# Secrets (wrangler secret put ...):
+# BOT_TOKEN, WEBHOOK_SECRET, ADMIN_PASSWORD, LOG_CHAT_ID, INTERNAL_API_SECRET,
+# QSTASH_TOKEN, QSTASH_CURRENT_SIGNING_KEY, QSTASH_NEXT_SIGNING_KEY (ixtiyoriy),
+# AI_BASE_URL, AI_API_KEY, AI_MODEL,
+# GITHUB_PAT, GITHUB_REPO (ixtiyoriy, /sync uchun)

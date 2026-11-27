@@ -1,0 +1,10 @@
+# Secrets — never read or send to any agent
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+.env
+.env*
+*.session
+*.session-journal
+*.key
+*.pem
