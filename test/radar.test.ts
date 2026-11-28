@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   countRecentStars,
   isStarPageSaturated,
@@ -13,7 +13,7 @@ import {
   splitList,
   type RawRadarItem,
 } from "../scripts/radar/adapters";
-import { buildLlmsTxt, heuristicEnrichment, mergeAiEnrichment, toIngestItem } from "../scripts/radar/enrich";
+import { aiConfigFromEnv, buildLlmsTxt, enrichItem, heuristicEnrichment, mergeAiEnrichment, toIngestItem } from "../scripts/radar/enrich";
 import { completionsUrl, extractCompletionText, parseJsonFromText } from "../src/shared/openai";
 import {
   computeRadarScore,
@@ -231,5 +231,66 @@ describe("isStarPageSaturated", () => {
     expect(isStarPageSaturated(fresh, now)).toBe(true);
     expect(isStarPageSaturated([...fresh.slice(1), "2025-12-25T00:00:00Z"], now)).toBe(false);
     expect(isStarPageSaturated(fresh.slice(0, 50), now)).toBe(false);
+  });
+});
+
+describe("AI 429 fallback", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  const okBody = JSON.stringify({ choices: [{ message: { content: JSON.stringify({ summary: "AI xulosa" }) } }] });
+  const env = {
+    AI_BASE_URL: "https://primary.test/v1",
+    AI_API_KEY: "secret-p1,\nsecret-p2",
+    AI_MODEL: "m1",
+    AI_FALLBACK_BASE_URL: "https://groq.test/v1",
+    AI_FALLBACK_API_KEY: "secret-f1",
+    AI_FALLBACK_MODEL: "m2",
+  };
+  /** key -> status; fetch qaysi kalit bilan chaqirilganini yozib boradi. */
+  function mockFetch(statuses: Record<string, number>) {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init: RequestInit) => {
+        const key = String((init.headers as Record<string, string>).Authorization).replace("Bearer ", "");
+        calls.push(key);
+        const status = statuses[key] ?? 200;
+        return new Response(status === 200 ? okBody : JSON.stringify({ error: { message: "quota" } }), { status });
+      }),
+    );
+    return calls;
+  }
+
+  it("key1 429 -> key2 ishlatiladi va key1 qayta urinilmaydi", async () => {
+    const calls = mockFetch({ "secret-p1": 429 });
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const ai = aiConfigFromEnv(env);
+    expect((await enrichItem(raw(), ai)).summary).toBe("AI xulosa");
+    await enrichItem(raw(), ai);
+    expect(calls).toEqual(["secret-p1", "secret-p2", "secret-p2"]);
+  });
+
+  it("barcha asosiy kalitlar 429 -> fallback provayder", async () => {
+    const calls = mockFetch({ "secret-p1": 429, "secret-p2": 429 });
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    expect((await enrichItem(raw(), aiConfigFromEnv(env))).summary).toBe("AI xulosa");
+    expect(calls).toEqual(["secret-p1", "secret-p2", "secret-f1"]);
+  });
+
+  it("hammasi 429 -> heuristika, xato otilmaydi, kalitlar logda yo'q", async () => {
+    mockFetch({ "secret-p1": 429, "secret-p2": 429, "secret-f1": 500 });
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const err = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const result = await enrichItem(raw(), aiConfigFromEnv(env));
+    expect(result).toEqual(heuristicEnrichment(raw()));
+    const out = [...log.mock.calls, ...err.mock.calls, ...warn.mock.calls].flat().join("\n");
+    expect(out).toContain("key 1/2 got 429, switching");
+    expect(out).not.toMatch(/secret-/);
+  });
+
+  it("fallback sozlanmasa o'tkazib yuboriladi", () => {
+    expect(aiConfigFromEnv({ ...env, AI_FALLBACK_BASE_URL: undefined })?.providers).toHaveLength(1);
+    expect(aiConfigFromEnv({})).toBeNull();
   });
 });

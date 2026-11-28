@@ -20,6 +20,8 @@ export interface CompletionRequest {
   /** `response_format: json_object` — provayder qo'llamasa ham matndan JSON ajratib olinadi. */
   json?: boolean;
   timeoutMs?: number;
+  /** 429/5xx uchun qayta urinishlar soni (default 3). */
+  maxRetries?: number;
 }
 
 export class AiConfigError extends Error {
@@ -98,7 +100,7 @@ export async function chatCompletion(config: AiConfig, request: CompletionReques
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(request.timeoutMs ?? 120_000),
     },
-    { maxRetries: 3, maxDelayMs: 30_000, baseDelayMs: 1_000 },
+    { maxRetries: request.maxRetries ?? 3, maxDelayMs: 30_000, baseDelayMs: 1_000 },
   );
 
   const raw = await response.text();

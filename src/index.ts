@@ -53,6 +53,15 @@ function parseJsonSafe(text: string): unknown {
 
 app.get("/", (c) => c.json({ ok: true, name: "vibe-edge-engine" }));
 
+/** Ochiq health: faqat D1 `SELECT 1` (qisqa timeout), tashqi xizmat yo'q, ichki ma'lumot chiqarilmaydi. */
+app.get("/health", async (c) => {
+  const ok = await Promise.race([
+    c.env.DB.prepare("SELECT 1").first().then(() => true, () => false),
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2_000)),
+  ]);
+  return c.json({ ok, name: "vibe-edge-engine", time: new Date().toISOString() }, ok ? 200 : 503);
+});
+
 app.post("/webhook", async (c) => {
   if (!isValidWebhookSecret(c.req.header("X-Telegram-Bot-Api-Secret-Token"), c.env.WEBHOOK_SECRET)) {
     return c.json({ ok: false, error: "unauthorized" }, 401);

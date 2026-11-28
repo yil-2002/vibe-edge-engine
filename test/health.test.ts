@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import app from "../src/index";
 import { runHealthChecks } from "../src/services/health";
 import type { Env } from "../src/types";
 
@@ -35,5 +36,26 @@ describe("runHealthChecks", () => {
     expect(report.ok).toBe(false);
     expect(report.checks.r2.ok).toBe(false);
     expect(report.checks.r2.error).toContain("timeout");
+  });
+});
+
+describe("GET /health (ochiq)", () => {
+  const ctx = { waitUntil: () => undefined, passThroughException: () => undefined } as unknown as ExecutionContext;
+  const envWith = (first: () => Promise<unknown>) =>
+    ({ INTERNAL_API_SECRET: "s", DB: { prepare: () => ({ first }) } }) as unknown as Env;
+
+  it("auth siz 200 va faqat ok/name/time", async () => {
+    const res = await app.request("/health", {}, envWith(async () => ({ "1": 1 })), ctx);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(Object.keys(body).sort()).toEqual(["name", "ok", "time"]);
+    expect(body.ok).toBe(true);
+    expect(body.name).toBe("vibe-edge-engine");
+  });
+
+  it("D1 xatosida 503", async () => {
+    const res = await app.request("/health", {}, envWith(() => Promise.reject(new Error("boom"))), ctx);
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { ok: boolean }).ok).toBe(false);
   });
 });

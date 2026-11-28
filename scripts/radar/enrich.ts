@@ -1,4 +1,4 @@
-import { assertAiConfig, chatCompletion, parseJsonFromText, type AiConfig } from "../../src/shared/openai";
+import { assertAiConfig, AiRequestError, chatCompletion, parseJsonFromText } from "../../src/shared/openai";
 import {
   computeRadarScore,
   RADAR_CATEGORIES,
@@ -19,12 +19,36 @@ export interface Enrichment {
 
 const LLMS_TXT_LIMIT = 8_000;
 
-export function aiConfigFromEnv(env: RadarEnv): AiConfig | null {
+/** Bitta provayder va uning (vergul/yangi qator bilan ajratilgan) kalitlari; tugagan kalitlar eslab qolinadi. */
+interface AiProvider {
+  label: string;
+  baseUrl: string;
+  model: string;
+  keys: string[];
+  exhausted: Set<number>;
+}
+
+export interface AiPool {
+  providers: AiProvider[];
+  exhaustedLogged?: boolean;
+}
+
+function providerFromEnv(label: string, baseUrl?: string, apiKey?: string, model?: string): AiProvider | null {
+  const keys = (apiKey ?? "").split(/[,\n]+/).map((k) => k.trim()).filter(Boolean);
   try {
-    return assertAiConfig({ baseUrl: env.AI_BASE_URL, apiKey: env.AI_API_KEY, model: env.AI_MODEL });
+    const cfg = assertAiConfig({ baseUrl, apiKey: keys[0], model });
+    return { label, baseUrl: cfg.baseUrl, model: cfg.model, keys, exhausted: new Set() };
   } catch {
     return null;
   }
+}
+
+export function aiConfigFromEnv(env: RadarEnv): AiPool | null {
+  const providers = [
+    providerFromEnv("primary", env.AI_BASE_URL, env.AI_API_KEY, env.AI_MODEL),
+    providerFromEnv("fallback", env.AI_FALLBACK_BASE_URL, env.AI_FALLBACK_API_KEY, env.AI_FALLBACK_MODEL),
+  ].filter((p): p is AiProvider => p !== null);
+  return providers.length > 0 ? { providers } : null;
 }
 
 function isCategory(value: unknown): value is RadarCategory {
@@ -96,23 +120,39 @@ const ENRICH_PROMPT = `Sen developer-tool tahlilchisisan. Berilgan repo/video/sa
  "llms_txt": "LLM uchun ixcham hujjat: nima qiladi, asosiy buyruqlar/toollar, sozlash. 3000 belgigacha, markdown"}
 Hech narsani to'qib chiqarma.`;
 
-export async function enrichItem(item: RawRadarItem, ai: AiConfig | null): Promise<Enrichment> {
+export async function enrichItem(item: RawRadarItem, ai: AiPool | null): Promise<Enrichment> {
   const fallback = heuristicEnrichment(item);
   if (!ai) return fallback;
-  const text = await chatCompletion(ai, {
-    json: true,
-    maxTokens: 1500,
-    temperature: 0.1,
-    timeoutMs: 90_000,
-    messages: [
-      { role: "system", content: ENRICH_PROMPT },
-      {
-        role: "user",
-        content: `Nomi: ${item.title}\nURL: ${item.url}\nManba: ${item.sourceType}\nTavsif: ${item.description}\n\n${item.content.slice(0, 12_000)}`,
-      },
-    ],
-  });
-  return mergeAiEnrichment(item, parseJsonFromText(text), fallback);
+  const messages = [
+    { role: "system" as const, content: ENRICH_PROMPT },
+    {
+      role: "user" as const,
+      content: `Nomi: ${item.title}\nURL: ${item.url}\nManba: ${item.sourceType}\nTavsif: ${item.description}\n\n${item.content.slice(0, 12_000)}`,
+    },
+  ];
+  for (const provider of ai.providers) {
+    for (let i = 0; i < provider.keys.length; i++) {
+      if (provider.exhausted.has(i)) continue;
+      try {
+        const text = await chatCompletion(
+          { baseUrl: provider.baseUrl, apiKey: provider.keys[i]!, model: provider.model },
+          { json: true, maxTokens: 1500, temperature: 0.1, timeoutMs: 90_000, maxRetries: 0, messages },
+        );
+        return mergeAiEnrichment(item, parseJsonFromText(text), fallback);
+      } catch (error) {
+        if (!(error instanceof AiRequestError) || !(error.status === 429 || error.status >= 500)) throw error;
+        if (!provider.exhausted.has(i)) {
+          provider.exhausted.add(i);
+          console.log(`[radar] ai: ${provider.label} key ${i + 1}/${provider.keys.length} got ${error.status}, switching`);
+        }
+      }
+    }
+  }
+  if (!ai.exhaustedLogged) {
+    ai.exhaustedLogged = true;
+    console.log("[radar] ai: all providers/keys exhausted, using heuristic enrichment");
+  }
+  return fallback;
 }
 
 export function toIngestItem(item: RawRadarItem, enrichment: Enrichment): IngestItemInput {
