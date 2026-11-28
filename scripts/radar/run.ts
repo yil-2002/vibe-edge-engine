@@ -7,6 +7,24 @@ import { aiConfigFromEnv, enrichItem, heuristicEnrichment, toIngestItem } from "
 const INGEST_CHUNK = 20;
 const AI_CONCURRENCY = 3;
 
+/**
+ * WORKER_URL secretini normallashtiradi: bo'shliq/qo'shtirnoqni olib tashlaydi,
+ * sxema bo'lmasa `https://` qo'shadi, oxirgi `/` larni kesadi va URL to'g'riligini tekshiradi.
+ */
+export function normalizeWorkerUrl(raw: string | undefined): string {
+  let value = (raw ?? "").trim().replace(/^['"]+|['"]+$/g, "").trim();
+  if (!value) throw new Error("WORKER_URL bo'sh");
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) value = `https://${value.replace(/^\/+/, "")}`;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error("WORKER_URL noto'g'ri URL (masalan: https://vibe-edge.<subdomain>.workers.dev)");
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error(`WORKER_URL protokoli qo'llab-quvvatlanmaydi: ${url.protocol}`);
+  return `${url.origin}${url.pathname}`.replace(/\/+$/, "");
+}
+
 function log(message: string): void {
   console.log(`[radar] ${message}`);
 }
@@ -48,7 +66,7 @@ async function collectAll(env: RadarEnv): Promise<RawRadarItem[]> {
 }
 
 async function sendToWorker(env: RadarEnv, items: IngestItemInput[]): Promise<number> {
-  const workerUrl = (env.WORKER_URL ?? "").replace(/\/+$/, "");
+  const workerUrl = normalizeWorkerUrl(env.WORKER_URL);
   let failures = 0;
   for (let i = 0; i < items.length; i += INGEST_CHUNK) {
     const chunk = items.slice(i, i + INGEST_CHUNK);
@@ -85,7 +103,7 @@ async function pruneOld(env: RadarEnv): Promise<void> {
   if (raw === "0" || raw === "off") return;
   const days = Math.min(365, Math.max(7, Math.floor(Number(raw)) || 30));
   try {
-    const workerUrl = (env.WORKER_URL ?? "").replace(/\/+$/, "");
+    const workerUrl = normalizeWorkerUrl(env.WORKER_URL);
     const response = await fetchWithRetry(
       `${workerUrl}/api/prune`,
       {
@@ -108,6 +126,8 @@ export async function main(env: RadarEnv): Promise<void> {
   if (!dryRun && (!env.WORKER_URL || !env.INTERNAL_API_SECRET)) {
     throw new Error("WORKER_URL va INTERNAL_API_SECRET majburiy (yoki DRY_RUN=1)");
   }
+  // URL xatosini skanerlashdan oldin aniqlaymiz — 10s+ ish behuda ketmasin.
+  if (!dryRun) normalizeWorkerUrl(env.WORKER_URL);
 
   const maxItems = Math.max(1, Number(env.RADAR_MAX_ITEMS ?? "40") || 40);
   const raw = dedupeItems(await collectAll(env));
