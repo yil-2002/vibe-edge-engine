@@ -47,7 +47,9 @@ export async function saveSyncState(kv: KVNamespace, updates: Record<string, num
 
 const GITHUB_REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
-export type DispatchResult = { ok: true } | { ok: false; reason: "not_configured" | "http_error"; status?: number };
+export type DispatchResult =
+  | { ok: true }
+  | { ok: false; reason: "not_configured" | "http_error"; status?: number; repo?: string; message?: string; acceptedPermissions?: string };
 
 /** GitHub `repository_dispatch` (event_type: tg_sync) — runner workflow ni ishga tushiradi. */
 export async function triggerGithubSync(
@@ -68,7 +70,24 @@ export async function triggerGithubSync(
     body: JSON.stringify({ event_type: "tg_sync" }),
   });
   // Muvaffaqiyatda GitHub 204 qaytaradi.
-  if (!response.ok) return { ok: false, reason: "http_error", status: response.status };
+  if (!response.ok) {
+    let message: string | undefined;
+    try {
+      const body = (await response.json()) as { message?: unknown };
+      if (typeof body.message === "string") message = body.message.slice(0, 200);
+    } catch {
+      // tana JSON emas — muhim emas
+    }
+    const accepted = response.headers.get("x-accepted-github-permissions") ?? undefined;
+    return {
+      ok: false,
+      reason: "http_error",
+      status: response.status,
+      repo,
+      ...(message ? { message } : {}),
+      ...(accepted ? { acceptedPermissions: accepted } : {}),
+    };
+  }
   return { ok: true };
 }
 

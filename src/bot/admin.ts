@@ -15,6 +15,7 @@ import {
 } from "../services/admin-auth";
 import { reportError } from "../services/logger";
 import { registerChannelHandlers, SYNC_STARTED_TEXT } from "./channels";
+import { registerMenuHandlers } from "./menu";
 import { formatR2Usage, getR2UsedBytes, R2_LIMIT_KEY } from "../services/storage";
 import {
   deleteVaultItem,
@@ -149,7 +150,7 @@ export function forwardOriginId(message: Message | undefined): { id: number; tit
   }
 }
 
-function formatRoute(route: Route, routeFilters: Filter[]): string {
+export function formatRoute(route: Route, routeFilters: Filter[]): string {
   const status = route.isActive ? "✅" : "⏸";
   const parts = [
     `${status} <b>#${route.id}</b> <code>${escapeHtml(route.sourceChatId)}</code> → <code>${escapeHtml(route.targetChatId)}</code> [${route.mode}]`,
@@ -316,7 +317,7 @@ export function registerAdminHandlers(bot: Bot, deps: AppDeps): void {
     await ctx.reply(AUTH_HINT);
   });
 
-  admin.command(["start", "help"], async (ctx) => {
+  admin.command("help", async (ctx) => {
     const [used, limitFlag] = await Promise.all([getR2UsedBytes(deps.env), deps.env.ALBUM_KV.get(R2_LIMIT_KEY)]);
     const stats = `\n\n📦 R2: <b>${formatR2Usage(used)}</b>${limitFlag === "1" ? " — 🛑 yozish to'xtatilgan" : ""}`;
     await ctx.reply(HELP_TEXT + stats, { parse_mode: "HTML" });
@@ -550,6 +551,7 @@ export function registerAdminHandlers(bot: Bot, deps: AppDeps): void {
   });
 
   registerChannelHandlers(admin, deps);
+  registerMenuHandlers(admin, deps);
 
   // Admin kanal/guruhdan post forward qilsa — ID sini aytamiz (route sozlash uchun qulay).
   admin.on("message", async (ctx) => {

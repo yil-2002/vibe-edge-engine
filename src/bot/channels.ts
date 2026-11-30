@@ -12,6 +12,7 @@ import {
   removeSyncPair,
   setSyncWizard,
   triggerGithubSync,
+  type DispatchResult,
   type SyncPair,
   type SyncTarget,
 } from "../services/sync";
@@ -19,13 +20,29 @@ import type { AppDeps } from "../types";
 
 export const SYNC_STARTED_TEXT = "🔄 Sinxronizatsiya ishga tushirildi.";
 
+/** Dispatch xatosini sabab va tuzatish yo'li bilan (sirsiz) tushuntiradi. */
+export function formatDispatchError(result: Extract<DispatchResult, { ok: false }>): string {
+  const lines = [`❌ GitHub dispatch xatosi: HTTP ${result.status ?? "?"}${result.repo ? ` (${result.repo})` : ""}`];
+  if (result.message) lines.push(`GitHub: ${result.message}`);
+  if (result.status === 403) {
+    lines.push(
+      `Token repoga kiradi, lekin ruxsati yetarli emas. /dispatches (repository_dispatch) uchun fine-grained PAT da Contents: Read and write kerak (Actions: write emas)${result.acceptedPermissions ? `; GitHub kutgan: ${result.acceptedPermissions}` : ""}. Classic PAT bo'lsa — repo (yoki public_repo) scope.`,
+    );
+  } else if (result.status === 404) {
+    lines.push("GITHUB_REPO noto'g'ri yoki token bu repoga kira olmaydi (fine-grained PAT ga repo qo'shilmagan).");
+  } else if (result.status === 401) {
+    lines.push("GITHUB_PAT yaroqsiz yoki muddati tugagan.");
+  }
+  return lines.join("\n");
+}
+
 /** GitHub runner ni ishga tushiradi va foydalanuvchiga ko'rsatiladigan matnni qaytaradi. */
 export async function runGithubSync(deps: AppDeps): Promise<string> {
   try {
     const result = await triggerGithubSync(deps.env);
     if (result.ok) return SYNC_STARTED_TEXT;
     if (result.reason === "not_configured") return "⚠️ GITHUB_PAT yoki GITHUB_REPO sozlanmagan (wrangler secret put ...).";
-    return `❌ GitHub dispatch xatosi: HTTP ${result.status ?? "?"}`;
+    return formatDispatchError(result);
   } catch (error) {
     deps.waitUntil(reportError(deps.env, error, { where: "admin.sync" }));
     return "❌ GitHub ga ulanib bo'lmadi. Xato logga yuborildi.";
@@ -45,7 +62,8 @@ export function renderChannelsMenu(pairs: SyncPair[]): { text: string; reply_mar
     lines.push(`${i + 1}. <code>${p.source}</code> → ${formatTarget(p.target)}${label}`);
     kb.text(`🗑 O'chirish #${i + 1}`, `ch:del:${pairKey(p)}`).row();
   });
-  kb.text("➕ Qo'shish", "ch:add").text("🔄 Hozir sinxronlash", "ch:sync");
+  kb.text("➕ Qo'shish", "ch:add").text("🔄 Hozir sinxronlash", "ch:sync").row();
+  kb.text("🧭 Marshrutlar", "m:routes").text("⬅️ Orqaga", "m:home");
   return { text: lines.join("\n"), reply_markup: kb };
 }
 
@@ -129,6 +147,7 @@ export function registerChannelHandlers<C extends Context>(admin: Composer<C>, d
     if (data === "ch:sync") {
       const text = await runGithubSync(deps);
       await ctx.answerCallbackQuery({ text: text.slice(0, 190) });
+      if (text !== SYNC_STARTED_TEXT) await ctx.reply(text);
       return;
     }
     if (data === "ch:tgt:me") {

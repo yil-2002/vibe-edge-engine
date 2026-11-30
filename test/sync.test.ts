@@ -144,6 +144,7 @@ describe("triggerGithubSync", () => {
       ok: false,
       reason: "http_error",
       status: 404,
+      repo: "u/r",
     });
   });
 });
