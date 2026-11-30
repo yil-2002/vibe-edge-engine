@@ -15,7 +15,7 @@ import {
 } from "../services/admin-auth";
 import { reportError } from "../services/logger";
 import { registerChannelHandlers, SYNC_STARTED_TEXT } from "./channels";
-import { registerMenuHandlers } from "./menu";
+import { awaitKey, COMMAND_RE, registerMenuHandlers } from "./menu";
 import { formatR2Usage, getR2UsedBytes, R2_LIMIT_KEY } from "../services/storage";
 import {
   deleteVaultItem,
@@ -197,6 +197,7 @@ async function downloadImage(ctx: Context, token: string, message: Message): Pro
 
 export const HELP_TEXT = [
   "<b>VibeEdge Engine</b> — admin panel",
+  "/start — asosiy menyu (Manba → Manzil → Filtr → Boshlash)",
   "",
   `<code>${escapeHtml(ADD_ROUTE_USAGE)}</code>`,
   "/routes — yo'nalishlar va filtrlar",
@@ -209,7 +210,7 @@ export const HELP_TEXT = [
   "/build &lt;id&gt; — vault elementidan READY_TO_BUILD.md",
   "/find &lt;so'rov&gt; — vault va radar bo'yicha semantik qidiruv",
   "/del_vault &lt;id&gt; — vault elementini (rasm, vektor, kesh bilan) o'chirish",
-  "/channels — sinxronizatsiya kanallari (qo'shish/o'chirish tugmalari)",
+  "/channels — juftliklar ro'yxati (o'chirish, hozir sinxronlash)",
   "/sync — kanal sinxronizatorini (GitHub Actions) ishga tushirish",
   "/logout — admin sessiyasini yopish",
 ].join("\n");
@@ -315,6 +316,13 @@ export function registerAdminHandlers(bot: Bot, deps: AppDeps): void {
       return;
     }
     await ctx.reply(AUTH_HINT);
+  });
+
+  // Har qanday buyruq menyudagi Manba/Manzil/Filtr kutish holatini bekor qiladi.
+  admin.use(async (ctx, next) => {
+    const text = ctx.message?.text;
+    if (text !== undefined && ctx.chat && COMMAND_RE.test(text)) await kv.delete(awaitKey(ctx.chat.id));
+    return next();
   });
 
   admin.command("help", async (ctx) => {

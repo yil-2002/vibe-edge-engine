@@ -1,18 +1,63 @@
-import { desc, eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { InlineKeyboard, type Composer, type Context } from "grammy";
+import type { Message } from "grammy/types";
 import { z } from "zod";
-import { filters as filtersTable, routes as routesTable, type Filter } from "../db/schema";
+import { filters as filtersTable, routes as routesTable } from "../db/schema";
 import { escapeHtml } from "../lib/telegram";
-import { invalidateRoutesCache } from "../services/forwarder";
 import { logoutAdmin } from "../services/admin-auth";
+import { invalidateRoutesCache } from "../services/forwarder";
+import { reportError } from "../services/logger";
 import { formatR2Usage, getR2UsedBytes, R2_LIMIT_KEY } from "../services/storage";
-import { clearSyncWizard, getSyncMap } from "../services/sync";
+import { addSyncPair, getSyncMap, MAX_SYNC_PAIRS, parseChatRef } from "../services/sync";
 import { listVaultItems } from "../services/vault";
 import type { AppDeps } from "../types";
-import { formatRoute, parseAddFilter } from "./admin";
+import { parseAddFilter } from "./admin";
+import { renderChannelsMenu, runGithubSync, SYNC_STARTED_TEXT } from "./channels";
 import { ensureWebhookUpdates } from "./webhook-heal";
-import { reportError } from "../services/logger";
-import { renderChannelsMenu, runGithubSync } from "./channels";
+
+/* ------------------------------------------------------------------ */
+/* Draft: Manba → Manzil → Filtr → Boshlash (har admin uchun KV da)     */
+/* ------------------------------------------------------------------ */
+
+const DRAFT_TTL_SEC = 7 * 24 * 3600;
+const AWAIT_TTL_SEC = 600;
+export const MAX_DRAFT_FILTERS = 20;
+
+export const draftKey = (userId: number): string => `menu:draft:${userId}`;
+export const awaitKey = (chatId: number): string => `menu:await:${chatId}`;
+
+const chatIdSchema = z.number().int().refine((n) => n !== 0 && Number.isSafeInteger(n));
+const filterType = z.enum(["blacklist", "whitelist", "replace"]);
+const draftFilter = z.object({ type: filterType, pattern: z.string().min(1).max(500), replacement: z.string().max(500).nullable() });
+const draftSchema = z.object({
+  sourceId: chatIdSchema.optional(),
+  sourceLabel: z.string().max(128).optional(),
+  targetId: chatIdSchema.optional(),
+  targetLabel: z.string().max(128).optional(),
+  filters: z.array(draftFilter).max(MAX_DRAFT_FILTERS).default([]),
+});
+export type Draft = z.infer<typeof draftSchema>;
+export type DraftFilter = z.infer<typeof draftFilter>;
+
+const awaitSchema = z.enum(["source", "target", "filter:blacklist", "filter:whitelist", "filter:replace"]);
+type AwaitState = z.infer<typeof awaitSchema>;
+
+export async function getDraft(kv: KVNamespace, userId: number): Promise<Draft> {
+  const raw = await kv.get(draftKey(userId));
+  if (raw) {
+    try {
+      const parsed = draftSchema.safeParse(JSON.parse(raw));
+      if (parsed.success) return parsed.data;
+    } catch {
+      // buzilgan qiymat — bo'sh draft
+    }
+  }
+  return { filters: [] };
+}
+
+async function saveDraft(kv: KVNamespace, userId: number, draft: Draft): Promise<void> {
+  await kv.put(draftKey(userId), JSON.stringify(draft), { expirationTtl: DRAFT_TTL_SEC });
+}
 
 /* ------------------------------------------------------------------ */
 /* Ekranlar (sof funksiyalar)                                           */
@@ -23,60 +68,88 @@ export interface Screen {
   reply_markup: InlineKeyboard;
 }
 
-export const MAIN_MENU_TEXT = [
-  "⚡️ <b>VibeEdge Engine</b> — boshqaruv paneli",
-  "",
-  "Bo'limni tanlang. Barcha slash buyruqlar ro'yxati: /help",
-].join("\n");
-
-export function renderMainMenu(): Screen {
-  const kb = new InlineKeyboard()
-    .text("🔗 Kanallar", "m:channels")
-    .text("🔎 Filtrlar", "m:filters")
-    .row()
-    .text("▶️ Sinxronlash", "m:sync")
-    .text("🗂 Vault", "m:vault")
-    .row()
-    .text("🛠 Build", "m:build")
-    .text("🆔 Chat ID", "m:id")
-    .row()
-    .text("⚙️ Sozlamalar", "m:settings");
-  return { text: MAIN_MENU_TEXT, reply_markup: kb };
-}
-
 const backKb = (to = "m:home"): InlineKeyboard => new InlineKeyboard().text("⬅️ Orqaga", to);
 
-export function renderFiltersScreen(filters: Filter[]): Screen {
-  const lines = ["🔎 <b>Filtrlar</b>", ""];
-  const kb = new InlineKeyboard();
-  if (filters.length === 0) lines.push("Hozircha filtr yo'q.");
-  filters.forEach((f, i) => {
-    const replacement = f.type === "replace" ? ` ⇒ «${escapeHtml(f.replacement ?? "")}»` : "";
-    lines.push(`f#${f.id} (#${f.routeId}) ${f.type}: <code>${escapeHtml(f.pattern.slice(0, 80))}</code>${replacement}`);
-    kb.text(`🗑 f#${f.id}`, `f:del:${f.id}`);
-    if (i % 3 === 2) kb.row();
-  });
-  if (filters.length % 3 !== 0) kb.row();
-  lines.push("", "Qo'shish — turini tanlang. O'chirish: 🗑 tugma yoki /del_filter &lt;id&gt;");
-  kb.text("➕ Blacklist", "f:add:blacklist").text("➕ Whitelist", "f:add:whitelist").row();
-  kb.text("➕ Replace", "f:add:replace").text("⬅️ Orqaga", "m:home");
-  return { text: lines.join("\n"), reply_markup: kb };
+function formatChat(id: number | undefined, label: string | undefined): string {
+  if (id === undefined) return "<i>tanlanmagan</i>";
+  return `<code>${id}</code>${label ? ` — ${escapeHtml(label)}` : ""}`;
 }
 
-export function renderIdScreen(userId: number, chatId: number): Screen {
+export function renderMainMenu(draft: Draft, notice?: string): Screen {
+  const text = [
+    ...(notice ? [notice, ""] : []),
+    "🏠 <b>Asosiy menyu</b>",
+    "Manba → Manzil → Filtr → Boshlash",
+    "",
+    `📥 Manba: ${formatChat(draft.sourceId, draft.sourceLabel)}`,
+    `🎯 Manzil: ${formatChat(draft.targetId, draft.targetLabel)}`,
+    `🔎 Filtr: ${draft.filters.length > 0 ? `${draft.filters.length} ta` : "yo'q"}`,
+  ].join("\n");
+  const kb = new InlineKeyboard()
+    .text("📥 Manba", "m:source")
+    .text("🎯 Manzil", "m:target")
+    .row()
+    .text("🔎 Filtr", "m:filter")
+    .text("▶️ Boshlash", "m:begin")
+    .row()
+    .text("📊 Juftliklar", "m:pairs")
+    .text("⚙️ Sozlamalar", "m:settings");
+  return { text, reply_markup: kb };
+}
+
+const CHAT_PROMPT: Record<"source" | "target", string> = {
+  source: "📥 <b>Manba</b> — postlar qayerdan olinsin?",
+  target: "🎯 <b>Manzil</b> — postlar qayerga yuborilsin?",
+};
+
+export function renderChatPrompt(kind: "source" | "target"): Screen {
   return {
     text: [
-      "🆔 <b>Chat ID</b>",
+      CHAT_PROMPT[kind],
       "",
-      `Sizning ID: <code>${userId}</code>`,
-      `Joriy chat ID: <code>${chatId}</code>`,
-      "",
-      "Kanal/guruh ID sini bilish uchun undan istalgan postni shu chatga forward qiling — bot ID sini qaytaradi.",
-      "Guruh ichida: /id",
+      "Quyidagilardan birini yuboring:",
+      "• kanal ID si: <code>-1001234567890</code>",
+      "• username: <code>@kanal</code>",
+      "• post linki: <code>https://t.me/c/…/…</code>",
+      "• yoki o'sha kanaldan bitta postni forward qiling",
     ].join("\n"),
     reply_markup: backKb(),
   };
 }
+
+const FILTER_LABEL: Record<DraftFilter["type"], string> = {
+  blacklist: "⛔ Blacklist",
+  whitelist: "✅ Whitelist",
+  replace: "✏️ Replace",
+};
+
+export function renderFilterScreen(draft: Draft): Screen {
+  const lines = ["🔎 <b>Filtr</b>", ""];
+  const kb = new InlineKeyboard();
+  if (draft.filters.length === 0) lines.push("Hozircha filtr yo'q (hamma postlar o'tadi).");
+  draft.filters.forEach((f, i) => {
+    const replacement = f.type === "replace" ? ` ⇒ «${escapeHtml(f.replacement ?? "")}»` : "";
+    lines.push(`${i + 1}. ${FILTER_LABEL[f.type]}: <code>${escapeHtml(f.pattern.slice(0, 80))}</code>${replacement}`);
+    kb.text(`🗑 ${i + 1}`, `d:fdel:${i}`);
+    if (i % 4 === 3) kb.row();
+  });
+  if (draft.filters.length % 4 !== 0) kb.row();
+  lines.push(
+    "",
+    "⛔ Blacklist — shu so'z bor postlar o'tmaydi",
+    "✅ Whitelist — faqat shu so'z bor postlar o'tadi",
+    "✏️ Replace — matnni almashtiradi",
+  );
+  kb.text("➕ Blacklist", "d:fadd:blacklist").text("➕ Whitelist", "d:fadd:whitelist").row();
+  kb.text("➕ Replace", "d:fadd:replace").text("⬅️ Orqaga", "m:home");
+  return { text: lines.join("\n"), reply_markup: kb };
+}
+
+const PATTERN_HINT: Record<DraftFilter["type"], string> = {
+  blacklist: "So'z yoki ifodani yuboring — u bor postlar o'tkazilmaydi.",
+  whitelist: "So'z yoki ifodani yuboring — faqat u bor postlar o'tkaziladi.",
+  replace: "Format: <code>nima =&gt; nimaga</code> (o'ng tomon bo'sh bo'lsa — o'chiriladi).",
+};
 
 export function renderSettingsScreen(usedBytes: number, limitReached: boolean): Screen {
   return {
@@ -86,36 +159,31 @@ export function renderSettingsScreen(usedBytes: number, limitReached: boolean): 
       `📦 R2 xotira: <b>${formatR2Usage(usedBytes)}</b>`,
       limitReached ? "🛑 Limitga yetildi — yangi fayllar yozilmayapti" : "✅ Yozish faol",
     ].join("\n"),
-    reply_markup: new InlineKeyboard().text("🚪 Chiqish (/logout)", "m:logout").row().text("⬅️ Orqaga", "m:home"),
+    reply_markup: new InlineKeyboard()
+      .text("🗂 Vault", "m:vault")
+      .text("🛠 Build", "m:build")
+      .row()
+      .text("🆔 Chat ID", "m:id")
+      .text("🚪 Chiqish (/logout)", "m:logout")
+      .row()
+      .text("⬅️ Orqaga", "m:home"),
   };
 }
 
-/* ------------------------------------------------------------------ */
-/* Filtr qo'shish wizard'i (KV)                                         */
-/* ------------------------------------------------------------------ */
-
-const FILTER_WIZARD_TTL_SEC = 600;
-export const filterWizardKey = (chatId: number): string => `menu:filter:${chatId}`;
-const filterTypeSchema = z.enum(["blacklist", "whitelist", "replace"]);
-const filterWizardSchema = z.object({ type: filterTypeSchema, routeId: z.number().int().positive() });
-type FilterWizard = z.infer<typeof filterWizardSchema>;
-
-async function getFilterWizard(kv: KVNamespace, chatId: number): Promise<FilterWizard | null> {
-  const raw = await kv.get(filterWizardKey(chatId));
-  if (!raw) return null;
-  try {
-    const parsed = filterWizardSchema.safeParse(JSON.parse(raw));
-    return parsed.success ? parsed.data : null;
-  } catch {
-    return null;
-  }
+export function renderIdScreen(userId: number, chat: number): Screen {
+  return {
+    text: [
+      "🆔 <b>Chat ID</b>",
+      "",
+      `Sizning ID: <code>${userId}</code>`,
+      `Joriy chat ID: <code>${chat}</code>`,
+      "",
+      "Kanal/guruh ID sini bilish uchun undan istalgan postni shu chatga forward qiling — bot ID sini qaytaradi.",
+      "Guruh ichida: /id",
+    ].join("\n"),
+    reply_markup: backKb("m:settings"),
+  };
 }
-
-const PATTERN_HINT: Record<Filter["type"], string> = {
-  blacklist: "Shu so'z/ifoda bor postlar o'tkazilmaydi.",
-  whitelist: "Faqat shu so'z/ifoda bor postlar o'tkaziladi.",
-  replace: "Format: <code>pattern =&gt; almashtirish</code> (almashtirish bo'sh bo'lishi mumkin).",
-};
 
 /* ------------------------------------------------------------------ */
 /* Handlerlar                                                           */
@@ -135,30 +203,132 @@ async function show(ctx: Context, screen: Screen): Promise<void> {
   await ctx.reply(screen.text, opts);
 }
 
+/** Telegram buyrug'i: `/nom`, ixtiyoriy `@bot`, keyin bo'shliq yoki matn oxiri. */
+export const COMMAND_RE = /^\/[A-Za-z0-9_]{1,32}(?:@[A-Za-z0-9_]+)?(?:\s|$)/;
+
+type ChatPick = { ok: true; id: number; title?: string } | { ok: false; error: string };
+
+/** Forward, `-100…` ID, t.me/c link yoki `@kanal` → chat ID (+ nom). */
+async function resolveChat(ctx: Context, message: Message): Promise<ChatPick> {
+  const origin = message.forward_origin;
+  if (origin?.type === "channel") return { ok: true, id: origin.chat.id, title: origin.chat.title };
+  if (origin?.type === "chat") return { ok: true, id: origin.sender_chat.id, title: origin.sender_chat.title };
+  const text = message.text?.trim() ?? "";
+  const id = text ? parseChatRef(text) : null;
+  if (id !== null) return { ok: true, id };
+  if (/^@[A-Za-z][A-Za-z0-9_]{3,31}$/.test(text)) {
+    try {
+      const chat = await ctx.api.getChat(text);
+      return { ok: true, id: chat.id, ...("title" in chat && chat.title ? { title: chat.title } : {}) };
+    } catch {
+      return { ok: false, error: `❌ ${escapeHtml(text)} topilmadi yoki bot uni ko'ra olmaydi. ID yuboring yoki postni forward qiling.` };
+    }
+  }
+  return { ok: false, error: "❌ Tanimadim. <code>-100…</code> ID, <code>@kanal</code>, post linki yoki forward yuboring." };
+}
+
 /** `admin` — faqat avtorizatsiyadan o'tgan private chat composer i. */
 export function registerMenuHandlers<C extends Context>(admin: Composer<C>, deps: AppDeps): void {
   const kv = deps.env.ALBUM_KV;
 
-  const loadFilters = (): Promise<Filter[]> => deps.db.select().from(filtersTable).orderBy(desc(filtersTable.id)).limit(60);
+  const setAwait = (chat: number, state: AwaitState) => kv.put(awaitKey(chat), state, { expirationTtl: AWAIT_TTL_SEC });
+  const clearAwait = (chat: number) => kv.delete(awaitKey(chat));
+  const getAwait = async (chat: number): Promise<AwaitState | null> => {
+    const parsed = awaitSchema.safeParse(await kv.get(awaitKey(chat)));
+    return parsed.success ? parsed.data : null;
+  };
 
-  const screens: Record<string, (ctx: Context) => Promise<Screen>> = {
-    home: async () => renderMainMenu(),
-    channels: async () => {
-      const menu = renderChannelsMenu(await getSyncMap(kv));
-      return { text: menu.text, reply_markup: menu.reply_markup };
+  const home = async (ctx: Context, userId: number, notice?: string) => show(ctx, renderMainMenu(await getDraft(kv, userId), notice));
+
+  /** ▶️ Boshlash: juftlik + marshrut + filtrlarni saqlaydi, draft ni tozalaydi, tg_sync ni ishga tushiradi. */
+  const begin = async (ctx: Context, userId: number): Promise<void> => {
+    const draft = await getDraft(kv, userId);
+    const source = draft.sourceId;
+    const target = draft.targetId;
+    if (source === undefined || target === undefined) {
+      const missing = [source === undefined ? "📥 Manba" : null, target === undefined ? "🎯 Manzil" : null].filter(Boolean);
+      await ctx.answerCallbackQuery({ text: `⚠️ Avval tanlang: ${missing.join(" va ")}`, show_alert: true });
+      return;
+    }
+    // Ikki marta bosilsa ikkinchisi bo'sh draft ko'radi (marshrut ikkilanmaydi).
+    await kv.delete(draftKey(userId));
+    await ctx.answerCallbackQuery({ text: "⏳ Saqlanmoqda…" });
+
+    const pairs = await getSyncMap(kv);
+    const pairExists = pairs.some((p) => p.source === source && p.target === target);
+    if (!pairExists && pairs.length >= MAX_SYNC_PAIRS) {
+      await saveDraft(kv, userId, draft);
+      await home(ctx, userId, "⚠️ Juftliklar soni chegarasiga yetildi. 📊 Juftliklar dan keraksizini o'chiring.");
+      return;
+    }
+
+    try {
+      // Avval D1 (marshrut + filtrlar), keyin KV juftligi — D1 xatosida yarim holat qolmasin.
+      const [existing] = await deps.db
+        .select({ id: routesTable.id, isActive: routesTable.isActive })
+        .from(routesTable)
+        .where(and(eq(routesTable.sourceChatId, String(source)), eq(routesTable.targetChatId, String(target))))
+        .limit(1);
+      let routeId: number;
+      if (existing) {
+        routeId = existing.id;
+        if (!existing.isActive) await deps.db.update(routesTable).set({ isActive: true }).where(eq(routesTable.id, routeId));
+      } else {
+        const [created] = await deps.db
+          .insert(routesTable)
+          .values({ sourceChatId: String(source), targetChatId: String(target), mode: "copy", removeLinks: false, customFooter: null })
+          .returning({ id: routesTable.id });
+        if (!created) throw new Error("routes insert hech narsa qaytarmadi");
+        routeId = created.id;
+      }
+      if (draft.filters.length > 0) {
+        const current = await deps.db.select().from(filtersTable).where(eq(filtersTable.routeId, routeId));
+        const sig = (f: { type: string; pattern: string; replacement: string | null }) => `${f.type}\u0000${f.pattern}\u0000${f.replacement ?? ""}`;
+        const have = new Set(current.map(sig));
+        const fresh = draft.filters.filter((f) => !have.has(sig(f)));
+        if (fresh.length > 0) {
+          await deps.db
+            .insert(filtersTable)
+            .values(fresh.map((f) => ({ routeId, type: f.type, pattern: f.pattern, replacement: f.replacement })));
+        }
+      }
+      if (!pairExists) {
+        const pair = await addSyncPair(kv, { source, target, ...(draft.sourceLabel ? { label: draft.sourceLabel } : {}) });
+        if (!pair.ok && pair.reason !== "duplicate") throw new Error(`addSyncPair: ${pair.reason}`);
+      }
+    } catch (error) {
+      invalidateRoutesCache();
+      await saveDraft(kv, userId, draft);
+      deps.waitUntil(reportError(deps.env, error, { where: "menu.begin" }));
+      await home(ctx, userId, "❌ Saqlashda xato. Draft saqlab qolindi, qayta urinib ko'ring. Xato logga yuborildi.");
+      return;
+    }
+    invalidateRoutesCache();
+
+    const syncText = await runGithubSync(deps);
+    const lines = [
+      "✅ <b>Boshlandi!</b>",
+      "",
+      `📥 ${formatChat(source, draft.sourceLabel)}`,
+      `🎯 ${formatChat(target, draft.targetLabel)}`,
+      `🔎 Filtr: ${draft.filters.length > 0 ? `${draft.filters.length} ta` : "yo'q"}`,
+      "",
+      syncText === SYNC_STARTED_TEXT ? "🔄 Sinxronlash (GitHub tg_sync) ishga tushirildi." : `⚠️ Sinxronlash: ${escapeHtml(syncText)}`,
+    ];
+    await show(ctx, {
+      text: lines.join("\n"),
+      reply_markup: new InlineKeyboard().text("📊 Juftliklar", "m:pairs").text("🏠 Asosiy menyu", "m:home"),
+    });
+  };
+
+  const screens: Record<string, (ctx: Context, userId: number) => Promise<Screen>> = {
+    home: async (_ctx, userId) => renderMainMenu(await getDraft(kv, userId)),
+    filter: async (_ctx, userId) => renderFilterScreen(await getDraft(kv, userId)),
+    pairs: async () => renderChannelsMenu(await getSyncMap(kv)),
+    settings: async () => {
+      const [used, flag] = await Promise.all([getR2UsedBytes(deps.env), kv.get(R2_LIMIT_KEY)]);
+      return renderSettingsScreen(used, flag === "1");
     },
-    routes: async () => {
-      const allRoutes = await deps.db.select().from(routesTable).orderBy(desc(routesTable.id)).limit(30);
-      const allFilters = allRoutes.length > 0 ? await loadFilters() : [];
-      const body =
-        allRoutes.length === 0
-          ? "Marshrutlar yo'q. Qo'shish: /add_route &lt;source&gt; &lt;target&gt; [copy|forward] [nolinks]"
-          : allRoutes.map((r) => formatRoute(r, allFilters.filter((f) => f.routeId === r.id))).join("\n\n");
-      const text = `🧭 <b>Marshrutlar</b> (forwarder)\n\n${body}\n\n/toggle_route &lt;id&gt; · /del_route &lt;id&gt;`;
-      return { text: text.slice(0, 4000), reply_markup: backKb("m:channels") };
-    },
-    filters: async () => renderFiltersScreen(await loadFilters()),
-    sync: async () => ({ text: `▶️ <b>Sinxronlash</b>\n\n${escapeHtml(await runGithubSync(deps))}`, reply_markup: backKb() }),
     vault: async () => {
       const items = await listVaultItems(deps, 10);
       const lines = ["🗂 <b>Vault</b> — oxirgi elementlar", ""];
@@ -172,28 +342,20 @@ export function registerMenuHandlers<C extends Context>(admin: Composer<C>, deps
         "<b>Saqlash:</b> istalgan xabar/rasmga <i>reply</i> qilib <code>/vault [sarlavha | izoh #teg]</code> yuboring.",
         "O'chirish: /del_vault &lt;id&gt; · Qidiruv: /find &lt;so'rov&gt;",
       );
-      return { text: lines.join("\n").slice(0, 4000), reply_markup: backKb() };
+      return { text: lines.join("\n").slice(0, 4000), reply_markup: backKb("m:settings") };
     },
     build: async () => {
       const items = await listVaultItems(deps, 10);
       const kb = new InlineKeyboard();
       for (const i of items) kb.text(`📦 #${i.id} ${i.title.slice(0, 40)}`, `build:${i.id}`).row();
-      kb.text("⬅️ Orqaga", "m:home");
+      kb.text("⬅️ Orqaga", "m:settings");
       const text =
         items.length === 0
           ? "🛠 <b>Build</b>\n\nVault bo'sh — avval 🗂 Vault orqali element saqlang."
           : "🛠 <b>Build</b>\n\nREADY_TO_BUILD.md yaratish uchun vault elementini tanlang (yoki /build &lt;id&gt;):";
       return { text, reply_markup: kb };
     },
-    id: async (ctx) => renderIdScreen(ctx.from?.id ?? 0, ctx.chat?.id ?? 0),
-    settings: async () => {
-      const [used, flag] = await Promise.all([getR2UsedBytes(deps.env), kv.get(R2_LIMIT_KEY)]);
-      return renderSettingsScreen(used, flag === "1");
-    },
-  };
-
-  const resetWizards = async (chatId: number): Promise<void> => {
-    await Promise.all([kv.delete(filterWizardKey(chatId)), clearSyncWizard(kv, chatId)]);
+    id: async (ctx, userId) => renderIdScreen(userId, ctx.chat?.id ?? 0),
   };
 
   admin.command("start", async (ctx) => {
@@ -203,92 +365,118 @@ export function registerMenuHandlers<C extends Context>(admin: Composer<C>, deps
         reportError(deps.env, error, { where: "menu.webhook_heal" }),
       ),
     );
-    if (ctx.chat) await resetWizards(ctx.chat.id);
-    await show(ctx, renderMainMenu());
+    await clearAwait(ctx.chat.id);
+    await home(ctx, ctx.from?.id ?? ctx.chat.id);
   });
 
   admin.callbackQuery(/^m:([a-z]+)$/, async (ctx) => {
     const name = ctx.match[1] ?? "";
-    const chatId = ctx.chat?.id;
+    const chat = ctx.chat?.id;
+    const userId = ctx.from.id;
+    if (chat === undefined) return ctx.answerCallbackQuery();
+    await clearAwait(chat);
+
     if (name === "logout") {
-      if (ctx.from) await logoutAdmin(kv, ctx.from.id);
+      await logoutAdmin(kv, userId);
       await ctx.answerCallbackQuery({ text: "👋 Chiqildi" });
       await ctx.editMessageText("👋 Admin sessiyasi yopildi. Qayta kirish: /auth").catch(() => ctx.reply("👋 Admin sessiyasi yopildi."));
       return;
     }
+    if (name === "begin") return begin(ctx, userId);
+    if (name === "source" || name === "target") {
+      await setAwait(chat, name);
+      await ctx.answerCallbackQuery();
+      await show(ctx, renderChatPrompt(name));
+      return;
+    }
     const render = screens[name];
     if (!render) return ctx.answerCallbackQuery();
-    if (name === "sync") await ctx.answerCallbackQuery({ text: "⏳ GitHub ga yuborilmoqda…" });
-    else await ctx.answerCallbackQuery();
-    if (name === "home" && chatId !== undefined) await resetWizards(chatId);
-    await show(ctx, await render(ctx));
+    await ctx.answerCallbackQuery();
+    await show(ctx, await render(ctx, userId));
   });
 
-  admin.callbackQuery(/^f:(add|rt|del):([a-z]+|\d{1,12})(?::(\d{1,12}))?$/, async (ctx) => {
-    const [, action, arg, extra] = ctx.match;
-    const chatId = ctx.chat?.id;
-    if (chatId === undefined) return ctx.answerCallbackQuery();
+  admin.callbackQuery(/^d:(fadd|fdel):([a-z]+|\d{1,2})$/, async (ctx) => {
+    const [, action, arg] = ctx.match;
+    const chat = ctx.chat?.id;
+    const userId = ctx.from.id;
+    if (chat === undefined) return ctx.answerCallbackQuery();
+    const draft = await getDraft(kv, userId);
 
-    if (action === "del") {
-      const id = Number(arg);
-      const deleted = await deps.db.delete(filtersTable).where(eq(filtersTable.id, id)).returning({ id: filtersTable.id });
-      invalidateRoutesCache();
-      await ctx.answerCallbackQuery({ text: deleted.length > 0 ? `🗑 f#${id} o'chirildi` : `❌ f#${id} topilmadi` });
-      await show(ctx, renderFiltersScreen(await loadFilters()));
-      return;
-    }
-
-    const type = filterTypeSchema.safeParse(arg);
-    if (!type.success) return ctx.answerCallbackQuery();
-
-    if (action === "add") {
-      await ctx.answerCallbackQuery();
-      const allRoutes = await deps.db.select().from(routesTable).orderBy(desc(routesTable.id)).limit(20);
-      if (allRoutes.length === 0) {
-        await show(ctx, {
-          text: "❌ Avval marshrut yarating: /add_route &lt;source&gt; &lt;target&gt;",
-          reply_markup: backKb("m:filters"),
-        });
-        return;
+    if (action === "fdel") {
+      const index = Number(arg);
+      if (index < draft.filters.length) {
+        draft.filters.splice(index, 1);
+        await saveDraft(kv, userId, draft);
       }
-      const kb = new InlineKeyboard();
-      for (const r of allRoutes) kb.text(`#${r.id} ${r.sourceChatId} → ${r.targetChatId}`.slice(0, 60), `f:rt:${type.data}:${r.id}`).row();
-      kb.text("⬅️ Orqaga", "m:filters");
-      await show(ctx, { text: `➕ <b>${type.data}</b> — qaysi marshrutga?`, reply_markup: kb });
+      await ctx.answerCallbackQuery({ text: "🗑 O'chirildi" });
+      await show(ctx, renderFilterScreen(draft));
       return;
     }
 
-    // action === "rt"
-    const routeId = Number(extra);
-    if (!Number.isSafeInteger(routeId) || routeId <= 0) return ctx.answerCallbackQuery();
-    await kv.put(filterWizardKey(chatId), JSON.stringify({ type: type.data, routeId }), { expirationTtl: FILTER_WIZARD_TTL_SEC });
+    const type = filterType.safeParse(arg);
+    if (!type.success) return ctx.answerCallbackQuery();
+    if (draft.filters.length >= MAX_DRAFT_FILTERS) {
+      await ctx.answerCallbackQuery({ text: `⚠️ Ko'pi bilan ${MAX_DRAFT_FILTERS} ta filtr`, show_alert: true });
+      return;
+    }
+    await setAwait(chat, `filter:${type.data}`);
     await ctx.answerCallbackQuery();
     await show(ctx, {
-      text: `✍️ #${routeId} uchun <b>${type.data}</b> pattern ni yuboring.\n${PATTERN_HINT[type.data]}\nRegex uchun: <code>/ifoda/flags</code>`,
-      reply_markup: new InlineKeyboard().text("❌ Bekor qilish", "m:filters"),
+      text: `${FILTER_LABEL[type.data]}\n\n${PATTERN_HINT[type.data]}\nRegex uchun: <code>/ifoda/flags</code>`,
+      reply_markup: backKb("m:filter"),
     });
   });
 
-  // Filtr wizard'i faol bo'lsa — buyruq bo'lmagan matn pattern sifatida olinadi.
-  admin.on("message:text", async (ctx, next) => {
-    if (ctx.message.text.startsWith("/")) return next();
-    const wizard = await getFilterWizard(kv, ctx.chat.id);
-    if (!wizard) return next();
-    const parsed = parseAddFilter(`${wizard.routeId} ${wizard.type} ${ctx.message.text}`);
+  // Manba/Manzil/Filtr kutilayotgan bo'lsa — buyruq bo'lmagan xabar shu yerda ushlanadi.
+  admin.on("message", async (ctx, next) => {
+    const userId = ctx.from?.id;
+    if (userId === undefined) return next();
+    // "/ifoda/i" kabi regex filtr matni; haqiqiy buyruqlar admin.ts da kutishni bekor qiladi.
+    if (ctx.message.text !== undefined && COMMAND_RE.test(ctx.message.text)) return next();
+    const state = await getAwait(ctx.chat.id);
+    if (!state) return next();
+    const draft = await getDraft(kv, userId);
+
+    if (state === "source" || state === "target") {
+      const pick = await resolveChat(ctx, ctx.message);
+      if (!pick.ok) {
+        await ctx.reply(pick.error, { parse_mode: "HTML" });
+        return;
+      }
+      const other = state === "source" ? draft.targetId : draft.sourceId;
+      if (other === pick.id) {
+        await ctx.reply("⚠️ Manba va Manzil bir xil bo'lishi mumkin emas. Boshqasini yuboring.");
+        return;
+      }
+      const label = pick.title?.slice(0, 128);
+      if (state === "source") {
+        draft.sourceId = pick.id;
+        draft.sourceLabel = label;
+      } else {
+        draft.targetId = pick.id;
+        draft.targetLabel = label;
+      }
+      await saveDraft(kv, userId, draft);
+      await clearAwait(ctx.chat.id);
+      await show(ctx, renderMainMenu(draft, state === "source" ? "✅ Manba saqlandi" : "✅ Manzil saqlandi"));
+      return;
+    }
+
+    // filter:<type>
+    const text = ctx.message.text;
+    if (!text) {
+      await ctx.reply("✍️ Filtr uchun matn yuboring.");
+      return;
+    }
+    const type = filterType.parse(state.slice("filter:".length));
+    const parsed = parseAddFilter(`1 ${type} ${text}`);
     if (!parsed.ok) {
-      await ctx.reply(`❌ ${parsed.error}\nQayta yuboring yoki /start.`);
+      await ctx.reply(`❌ ${parsed.error}\nQayta yuboring yoki ⬅️ Orqaga.`);
       return;
     }
-    const [route] = await deps.db.select({ id: routesTable.id }).from(routesTable).where(eq(routesTable.id, wizard.routeId)).limit(1);
-    await kv.delete(filterWizardKey(ctx.chat.id));
-    if (!route) {
-      await ctx.reply(`❌ Marshrut #${wizard.routeId} topilmadi`);
-      return;
-    }
-    const [created] = await deps.db.insert(filtersTable).values(parsed.value).returning();
-    if (!created) throw new Error("filters insert hech narsa qaytarmadi");
-    invalidateRoutesCache();
-    await ctx.reply(`✅ f#${created.id} (${created.type}) #${created.routeId} ga qo'shildi`);
-    await show(ctx, renderFiltersScreen(await loadFilters()));
+    draft.filters.push({ type, pattern: parsed.value.pattern, replacement: parsed.value.replacement });
+    await saveDraft(kv, userId, draft);
+    await clearAwait(ctx.chat.id);
+    await show(ctx, renderFilterScreen(draft));
   });
 }

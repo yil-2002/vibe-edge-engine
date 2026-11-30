@@ -13,7 +13,6 @@ import {
   saveSyncState,
   SYNC_MAP_KEY,
   SYNC_STATE_KEY,
-  syncWizardKey,
   triggerGithubSync,
 } from "../src/services/sync";
 import type { AppDeps, Env } from "../src/types";
@@ -232,92 +231,5 @@ describe("kanallar ro'yxati (sync:map)", () => {
     expect(await removeSyncPair(kv, "-1001:me")).toEqual([{ source: -1001, target: -1002 }]);
     store.set(SYNC_MAP_KEY, "garbage");
     expect(await getSyncMap(kv)).toEqual([]);
-  });
-});
-
-describe("/channels wizard", () => {
-  const botInfo = {
-    id: 1,
-    is_bot: true,
-    first_name: "bot",
-    username: "test_bot",
-    can_join_groups: true,
-    can_read_all_group_messages: false,
-    supports_inline_queries: false,
-    can_connect_to_business: false,
-    has_main_web_app: false,
-  } as Bot["botInfo"];
-  const from = { id: USER, is_bot: false, first_name: "U" };
-  const chat = { id: USER, type: "private" as const, first_name: "U" };
-
-  function setup() {
-    const { kv, store } = makeKv();
-    store.set(adminAuthKey(USER), "1");
-    const calls: { method: string; payload: Record<string, unknown> }[] = [];
-    const bot = new Bot("123:test", { botInfo });
-    bot.api.config.use(async (_prev, method, payload) => {
-      calls.push({ method, payload: payload as Record<string, unknown> });
-      return { ok: true, result: true } as never;
-    });
-    const deps = { env: { ALBUM_KV: kv }, db: {}, waitUntil: () => undefined, origin: "https://w" } as unknown as AppDeps;
-    registerAdminHandlers(bot, deps);
-    let n = 0;
-    const text = (t: string) =>
-      bot.handleUpdate({
-        update_id: ++n,
-        message: {
-          message_id: n,
-          date: 0,
-          text: t,
-          from,
-          chat,
-          ...(t.startsWith("/") ? { entities: [{ type: "bot_command" as const, offset: 0, length: t.split(" ")[0]!.length }] } : {}),
-        },
-      });
-    const press = (data: string) =>
-      bot.handleUpdate({
-        update_id: ++n,
-        callback_query: {
-          id: String(n),
-          from,
-          chat_instance: "x",
-          data,
-          message: { message_id: 1, date: 0, chat, text: "menu" },
-        },
-      } as Update);
-    const texts = () => calls.filter((c) => c.method === "sendMessage").map((c) => String(c.payload.text));
-    return { store, kv, calls, text, press, texts };
-  }
-
-  it("link → Saved Messages oqimi saqlaydi", async () => {
-    const t = setup();
-    await t.text("/channels");
-    expect(t.texts()[0]).toMatch(/Hozircha juftlik yo'q/);
-    await t.press("ch:add");
-    expect(t.store.has(syncWizardKey(USER))).toBe(true);
-    await t.text("https://t.me/c/1234567890/55");
-    expect(t.texts().at(-1)).toMatch(/-1001234567890/);
-    await t.press("ch:tgt:me");
-    expect(await getSyncMap(t.kv)).toEqual([{ source: -1001234567890, target: "me" }]);
-    expect(t.store.has(syncWizardKey(USER))).toBe(false);
-    expect(t.texts().some((x) => x.startsWith("✅ Saqlandi"))).toBe(true);
-  });
-
-  it("forward manba + ID qabul qiluvchi; o'chirish tugmasi", async () => {
-    const t = setup();
-    await t.press("ch:add");
-    await t.text("-1009");
-    await t.text("-1008");
-    expect(await getSyncMap(t.kv)).toEqual([{ source: -1009, target: -1008 }]);
-    await t.press("ch:del:-1009:-1008");
-    expect(await getSyncMap(t.kv)).toEqual([]);
-  });
-
-  it("noto'g'ri kiritishda wizard davom etadi", async () => {
-    const t = setup();
-    await t.press("ch:add");
-    await t.text("salom");
-    expect(t.texts().at(-1)).toMatch(/Tanimadim/);
-    expect(t.store.has(syncWizardKey(USER))).toBe(true);
   });
 });

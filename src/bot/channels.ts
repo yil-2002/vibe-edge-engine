@@ -1,16 +1,13 @@
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import { InlineKeyboard, type Composer, type Context } from "grammy";
-import type { Message } from "grammy/types";
+import { filters as filtersTable, routes as routesTable } from "../db/schema";
 import { escapeHtml } from "../lib/telegram";
 import { reportError } from "../services/logger";
+import { invalidateRoutesCache } from "../services/forwarder";
 import {
-  addSyncPair,
-  clearSyncWizard,
   getSyncMap,
-  getSyncWizard,
   pairKey,
-  parseChatRef,
   removeSyncPair,
-  setSyncWizard,
   triggerGithubSync,
   type DispatchResult,
   type SyncPair,
@@ -53,40 +50,20 @@ function formatTarget(target: SyncTarget): string {
   return target === "me" ? "📥 Saved Messages" : `<code>${target}</code>`;
 }
 
+/** 📊 Juftliklar ekrani: faol Manba → Manzil ro'yxati, 🗑 O'chirish, 🔄 Hozir sinxronlash. */
 export function renderChannelsMenu(pairs: SyncPair[]): { text: string; reply_markup: InlineKeyboard } {
   const kb = new InlineKeyboard();
-  const lines = ["🔗 <b>Sinxronizatsiya kanallari</b>", ""];
-  if (pairs.length === 0) lines.push("Hozircha juftlik yo'q. ➕ Qo'shish ni bosing.");
+  const lines = ["📊 <b>Juftliklar</b> (Manba → Manzil)", ""];
+  if (pairs.length === 0) lines.push("Hozircha juftlik yo'q. Asosiy menyuda 📥 Manba va 🎯 Manzil ni tanlab ▶️ Boshlash ni bosing.");
   pairs.forEach((p, i) => {
     const label = p.label ? ` — ${escapeHtml(p.label)}` : "";
     lines.push(`${i + 1}. <code>${p.source}</code> → ${formatTarget(p.target)}${label}`);
     kb.text(`🗑 O'chirish #${i + 1}`, `ch:del:${pairKey(p)}`).row();
   });
-  kb.text("➕ Qo'shish", "ch:add").text("🔄 Hozir sinxronlash", "ch:sync").row();
-  kb.text("🧭 Marshrutlar", "m:routes").text("⬅️ Orqaga", "m:home");
+  kb.text("🔄 Hozir sinxronlash", "ch:sync").row();
+  kb.text("⬅️ Orqaga", "m:home");
   return { text: lines.join("\n"), reply_markup: kb };
 }
-
-const TARGET_PROMPT =
-  "2/2. <b>Qabul qiluvchi joy:</b> tugmani bosing yoki boshqa kanal/guruh ID sini, post linkini (<code>https://t.me/c/…/…</code>) yuboring yoki undan post forward qiling.";
-
-const targetKeyboard = (): InlineKeyboard =>
-  new InlineKeyboard().text("📥 Saved Messages (me)", "ch:tgt:me").row().text("❌ Bekor qilish", "ch:cancel");
-
-/** Forward qilingan kanal/guruh posti yoki matndagi link/ID → chat ID (+ nom). */
-function extractChat(message: Message): { id: number; title?: string } | null {
-  const origin = message.forward_origin;
-  if (origin?.type === "channel") return { id: origin.chat.id, title: origin.chat.title };
-  if (origin?.type === "chat") return { id: origin.sender_chat.id, title: origin.sender_chat.title };
-  const id = message.text ? parseChatRef(message.text) : null;
-  return id === null ? null : { id };
-}
-
-const ADD_ERRORS = {
-  duplicate: "⚠️ Bu juftlik allaqachon bor.",
-  same: "⚠️ Manba va qabul qiluvchi bir xil bo'lishi mumkin emas.",
-  limit: "⚠️ Juftliklar soni chegarasiga yetildi.",
-} as const;
 
 /** `admin` — faqat avtorizatsiyadan o'tgan private chat composer i. */
 export function registerChannelHandlers<C extends Context>(admin: Composer<C>, deps: AppDeps): void {
@@ -106,17 +83,31 @@ export function registerChannelHandlers<C extends Context>(admin: Composer<C>, d
     await ctx.reply(menu.text, opts);
   };
 
-  const finish = async (ctx: Context, chatId: number, source: number, target: SyncTarget, label?: string) => {
-    const result = await addSyncPair(kv, { source, target, label });
-    await clearSyncWizard(kv, chatId);
-    await ctx.reply(result.ok ? `✅ Saqlandi: <code>${source}</code> → ${formatTarget(target)}` : ADD_ERRORS[result.reason], {
-      parse_mode: "HTML",
-    });
-    await showMenu(ctx);
+  /** Juftlik o'chirilganda ▶️ Boshlash yaratgan mos forwarder marshruti va filtrlari ham o'chiriladi. */
+  const removeMatchingRoutes = async (key: string): Promise<void> => {
+    const [source, target] = key.split(":");
+    if (!source || !target || target === "me") return;
+    const matched = await deps.db
+      .select({ id: routesTable.id })
+      .from(routesTable)
+      .where(
+        and(
+          eq(routesTable.sourceChatId, source),
+          eq(routesTable.targetChatId, target),
+          // Faqat ▶️ Boshlash yaratadigan ko'rinishdagi marshrut — /add_route bilan sozlanganlarga tegmaymiz.
+          eq(routesTable.mode, "copy"),
+          eq(routesTable.removeLinks, false),
+          isNull(routesTable.customFooter),
+        ),
+      );
+    if (matched.length === 0) return;
+    const ids = matched.map((r) => r.id);
+    await deps.db.delete(filtersTable).where(inArray(filtersTable.routeId, ids));
+    await deps.db.delete(routesTable).where(inArray(routesTable.id, ids));
+    invalidateRoutesCache();
   };
 
   admin.command("channels", async (ctx) => {
-    if (ctx.chat) await clearSyncWizard(kv, ctx.chat.id);
     await showMenu(ctx);
   });
 
@@ -126,65 +117,20 @@ export function registerChannelHandlers<C extends Context>(admin: Composer<C>, d
 
   admin.callbackQuery(/^ch:/, async (ctx) => {
     const data = ctx.callbackQuery.data;
-    const chatId = ctx.chat?.id;
-    if (chatId === undefined) return ctx.answerCallbackQuery();
-
-    if (data === "ch:add") {
-      await setSyncWizard(kv, chatId, { step: "source" });
-      await ctx.answerCallbackQuery();
-      await ctx.reply(
-        "1/2. <b>Manba kanal:</b> kanalning istalgan post linkini (<code>https://t.me/c/1234567890/55</code>), <code>-100…</code> ID sini yuboring yoki undan post forward qiling.",
-        { parse_mode: "HTML", reply_markup: new InlineKeyboard().text("❌ Bekor qilish", "ch:cancel") },
-      );
-      return;
-    }
-    if (data === "ch:cancel") {
-      await clearSyncWizard(kv, chatId);
-      await ctx.answerCallbackQuery({ text: "Bekor qilindi" });
-      await showMenu(ctx, true);
-      return;
-    }
     if (data === "ch:sync") {
       const text = await runGithubSync(deps);
       await ctx.answerCallbackQuery({ text: text.slice(0, 190) });
       if (text !== SYNC_STARTED_TEXT) await ctx.reply(text);
       return;
     }
-    if (data === "ch:tgt:me") {
-      const wizard = await getSyncWizard(kv, chatId);
-      await ctx.answerCallbackQuery();
-      if (wizard?.step !== "target") {
-        await ctx.reply("⌛ Sessiya tugagan. /channels dan qaytadan boshlang.");
-        return;
-      }
-      await finish(ctx, chatId, wizard.source, "me", wizard.label);
-      return;
-    }
     if (data.startsWith("ch:del:")) {
-      await removeSyncPair(kv, data.slice("ch:del:".length));
+      const key = data.slice("ch:del:".length);
+      await removeSyncPair(kv, key);
+      await removeMatchingRoutes(key);
       await ctx.answerCallbackQuery({ text: "🗑 O'chirildi" });
       await showMenu(ctx, true);
       return;
     }
     await ctx.answerCallbackQuery();
-  });
-
-  // Wizard faol bo'lsa — buyruq bo'lmagan xabarlar shu yerda ushlanadi.
-  admin.on("message", async (ctx, next) => {
-    const wizard = await getSyncWizard(kv, ctx.chat.id);
-    if (!wizard || ctx.message.text?.startsWith("/")) return next();
-    const chat = extractChat(ctx.message);
-    if (!chat) {
-      await ctx.reply("❌ Tanimadim. Post linki (<code>https://t.me/c/…/…</code>), <code>-100…</code> ID yoki forward yuboring.", {
-        parse_mode: "HTML",
-      });
-      return;
-    }
-    if (wizard.step === "source") {
-      await setSyncWizard(kv, ctx.chat.id, { step: "target", source: chat.id, ...(chat.title ? { label: chat.title } : {}) });
-      await ctx.reply(`Manba: <code>${chat.id}</code>\n\n${TARGET_PROMPT}`, { parse_mode: "HTML", reply_markup: targetKeyboard() });
-      return;
-    }
-    await finish(ctx, ctx.chat.id, wizard.source, chat.id, wizard.label);
   });
 }

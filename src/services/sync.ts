@@ -96,10 +96,7 @@ export async function triggerGithubSync(
 /* ------------------------------------------------------------------ */
 
 export const SYNC_MAP_KEY = "sync:map";
-export const SYNC_WIZARD_TTL_SEC = 600;
 export const MAX_SYNC_PAIRS = 50;
-
-export const syncWizardKey = (chatId: number): string => `sync:wizard:${chatId}`;
 
 export type SyncTarget = number | "me";
 
@@ -165,30 +162,4 @@ export function parseChatRef(input: string): number | null {
   const link = /^(?:https?:\/\/)?(?:t|telegram)\.me\/c\/(\d{1,16})(?:\/\d+)*\/?(?:\?.*)?$/i.exec(text);
   const value = link ? Number(`-100${link[1]}`) : /^-\d{1,20}$/.test(text) ? Number(text) : NaN;
   return Number.isSafeInteger(value) && value !== 0 ? value : null;
-}
-
-export type SyncWizard = { step: "source" } | { step: "target"; source: number; label?: string };
-
-const wizardSchema = z.union([
-  z.object({ step: z.literal("source") }),
-  z.object({ step: z.literal("target"), source: chatIdNumber, label: z.string().max(128).optional() }),
-]);
-
-export async function getSyncWizard(kv: KVNamespace, chatId: number): Promise<SyncWizard | null> {
-  const raw = await kv.get(syncWizardKey(chatId));
-  if (!raw) return null;
-  try {
-    const parsed = wizardSchema.safeParse(JSON.parse(raw));
-    return parsed.success ? parsed.data : null;
-  } catch {
-    return null;
-  }
-}
-
-export async function setSyncWizard(kv: KVNamespace, chatId: number, state: SyncWizard): Promise<void> {
-  await kv.put(syncWizardKey(chatId), JSON.stringify(state), { expirationTtl: SYNC_WIZARD_TTL_SEC });
-}
-
-export async function clearSyncWizard(kv: KVNamespace, chatId: number): Promise<void> {
-  await kv.delete(syncWizardKey(chatId));
 }
