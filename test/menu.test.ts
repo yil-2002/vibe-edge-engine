@@ -5,6 +5,7 @@ import { registerAdminHandlers } from "../src/bot/admin";
 import { formatDispatchError } from "../src/bot/channels";
 import { filterWizardKey, renderMainMenu } from "../src/bot/menu";
 import { adminAuthKey } from "../src/services/admin-auth";
+import { ensureWebhookUpdates, resetWebhookHealCache } from "../src/bot/webhook-heal";
 import type { AppDeps } from "../src/types";
 
 const USER = 42;
@@ -140,5 +141,37 @@ describe("formatDispatchError", () => {
   it("404 va 401 uchun tushuntirish", () => {
     expect(formatDispatchError({ ok: false, reason: "http_error", status: 404, repo: "a/b" })).toMatch(/GITHUB_REPO/);
     expect(formatDispatchError({ ok: false, reason: "http_error", status: 401 })).toMatch(/yaroqsiz/);
+  });
+});
+
+describe("ensureWebhookUpdates", () => {
+  const mkApi = (allowed: string[] | undefined, url = "https://w.dev/webhook") => {
+    const setWebhook = vi.fn(async () => true);
+    const api = { getWebhookInfo: vi.fn(async () => ({ url, allowed_updates: allowed })), setWebhook };
+    return { api: api as unknown as import("grammy").Api, setWebhook };
+  };
+
+  it("callback_query yo'q bo'lsa qayta o'rnatadi (URL va secret saqlanadi)", async () => {
+    resetWebhookHealCache();
+    const { api, setWebhook } = mkApi(["message", "channel_post"]);
+    expect(await ensureWebhookUpdates(api, "sec")).toBe("fixed");
+    const [url, opts] = setWebhook.mock.calls[0] as unknown as [string, { secret_token: string; allowed_updates: string[] }];
+    expect(url).toBe("https://w.dev/webhook");
+    expect(opts.secret_token).toBe("sec");
+    expect(opts.allowed_updates).toEqual(expect.arrayContaining(["callback_query", "message", "edited_channel_post"]));
+  });
+
+  it("bo'sh ro'yxat (standart) yoki to'liq — tegmaydi", async () => {
+    resetWebhookHealCache();
+    const { api, setWebhook } = mkApi([]);
+    expect(await ensureWebhookUpdates(api, "sec")).toBe("ok");
+    expect(setWebhook).not.toHaveBeenCalled();
+  });
+
+  it("webhook yo'q — tegmaydi", async () => {
+    resetWebhookHealCache();
+    const { api, setWebhook } = mkApi(undefined, "");
+    expect(await ensureWebhookUpdates(api, "sec")).toBe("no_webhook");
+    expect(setWebhook).not.toHaveBeenCalled();
   });
 });

@@ -10,6 +10,8 @@ import { clearSyncWizard, getSyncMap } from "../services/sync";
 import { listVaultItems } from "../services/vault";
 import type { AppDeps } from "../types";
 import { formatRoute, parseAddFilter } from "./admin";
+import { ensureWebhookUpdates } from "./webhook-heal";
+import { reportError } from "../services/logger";
 import { renderChannelsMenu, runGithubSync } from "./channels";
 
 /* ------------------------------------------------------------------ */
@@ -195,6 +197,12 @@ export function registerMenuHandlers<C extends Context>(admin: Composer<C>, deps
   };
 
   admin.command("start", async (ctx) => {
+    // Inline tugmalar ishlashi uchun webhook callback_query ni qabul qilishi shart.
+    deps.waitUntil(
+      ensureWebhookUpdates(ctx.api, deps.env.WEBHOOK_SECRET).catch((error) =>
+        reportError(deps.env, error, { where: "menu.webhook_heal" }),
+      ),
+    );
     if (ctx.chat) await resetWizards(ctx.chat.id);
     await show(ctx, renderMainMenu());
   });
