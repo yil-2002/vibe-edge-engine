@@ -13,6 +13,7 @@ import { listVaultItems } from "../services/vault";
 import type { AppDeps } from "../types";
 import { parseAddFilter } from "./admin";
 import { renderChannelsMenu, runGithubSync, SYNC_STARTED_TEXT } from "./channels";
+import { followSync } from "./status";
 import { ensureWebhookUpdates } from "./webhook-heal";
 
 /* ------------------------------------------------------------------ */
@@ -306,6 +307,7 @@ export function registerMenuHandlers<C extends Context>(admin: Composer<C>, deps
     invalidateRoutesCache();
 
     const syncText = await runGithubSync(deps);
+    if (syncText === SYNC_STARTED_TEXT) await followSync(ctx, deps); // jonli holat xabari
     const lines = [
       "✅ <b>Boshlandi!</b>",
       "",

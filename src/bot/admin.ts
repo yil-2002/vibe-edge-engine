@@ -16,6 +16,7 @@ import {
 import { reportError } from "../services/logger";
 import { registerChannelHandlers, SYNC_STARTED_TEXT } from "./channels";
 import { awaitKey, COMMAND_RE, registerMenuHandlers } from "./menu";
+import { registerStatusHandlers } from "./status";
 import { formatR2Usage, getR2UsedBytes, R2_LIMIT_KEY } from "../services/storage";
 import {
   deleteVaultItem,
@@ -212,6 +213,7 @@ export const HELP_TEXT = [
   "/del_vault &lt;id&gt; — vault elementini (rasm, vektor, kesh bilan) o'chirish",
   "/channels — juftliklar ro'yxati (o'chirish, hozir sinxronlash)",
   "/sync — kanal sinxronizatorini (GitHub Actions) ishga tushirish",
+  "/status — sinxronizatsiya holati (jonli xabar)",
   "/logout — admin sessiyasini yopish",
 ].join("\n");
 
@@ -558,6 +560,7 @@ export function registerAdminHandlers(bot: Bot, deps: AppDeps): void {
     await ctx.reply((await deleteVaultItem(deps, id)) ? `🗑 Vault #${id} o'chirildi` : `❌ Vault #${id} topilmadi`);
   });
 
+  registerStatusHandlers(admin, deps);
   registerChannelHandlers(admin, deps);
   registerMenuHandlers(admin, deps);
 

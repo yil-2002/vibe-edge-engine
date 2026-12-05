@@ -14,6 +14,7 @@ import {
   type SyncTarget,
 } from "../services/sync";
 import type { AppDeps } from "../types";
+import { followSync } from "./status";
 
 export const SYNC_STARTED_TEXT = "🔄 Sinxronizatsiya ishga tushirildi.";
 
@@ -112,7 +113,9 @@ export function registerChannelHandlers<C extends Context>(admin: Composer<C>, d
   });
 
   admin.command("sync", async (ctx) => {
-    await ctx.reply(await runGithubSync(deps));
+    const text = await runGithubSync(deps);
+    await ctx.reply(text);
+    if (text === SYNC_STARTED_TEXT) await followSync(ctx, deps);
   });
 
   admin.callbackQuery(/^ch:/, async (ctx) => {
@@ -121,6 +124,7 @@ export function registerChannelHandlers<C extends Context>(admin: Composer<C>, d
       const text = await runGithubSync(deps);
       await ctx.answerCallbackQuery({ text: text.slice(0, 190) });
       if (text !== SYNC_STARTED_TEXT) await ctx.reply(text);
+      else await followSync(ctx, deps);
       return;
     }
     if (data.startsWith("ch:del:")) {

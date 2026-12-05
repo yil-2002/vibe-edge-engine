@@ -12,7 +12,8 @@ import { AlbumNotReadyError, flushAlbum } from "./services/forwarder";
 import { runHealthChecks } from "./services/health";
 import { ingestRadarItems, pruneRadarItems } from "./services/ingest";
 import { describeError, redact, reportError } from "./services/logger";
-import { getSyncMap, getSyncState, MAX_SYNC_STATE_BYTES, saveSyncState, syncStatePayloadSchema } from "./services/sync";
+import { failedIds, getSyncMap, getSyncState, MAX_SYNC_STATE_BYTES, saveSyncState, syncStatePayloadSchema } from "./services/sync";
+import { MAX_PROGRESS_BYTES, progressSchema, saveSyncStatus, updateLiveMessage } from "./services/sync-progress";
 import { buildVaultPackage, VaultNotFoundError } from "./services/vault";
 import type { AppDeps, HonoEnv } from "./types";
 
@@ -213,7 +214,9 @@ app.get("/internal/health", async (c) => {
 
 app.get("/internal/sync/state", async (c) => {
   const [state, map] = await Promise.all([getSyncState(c.env.ALBUM_KV), getSyncMap(c.env.ALBUM_KV)]);
-  return c.json({ ...state, map });
+  // Runner yiqilgan postlar ro'yxati saqlanishini shu sarlavhadan biladi.
+  c.header("X-Sync-Features", "failed");
+  return c.json({ ...state, ...(state.failed ? { failed: failedIds(state.failed) } : {}), map });
 });
 
 app.post("/internal/sync/state", async (c) => {
@@ -224,8 +227,24 @@ app.post("/internal/sync/state", async (c) => {
   if (raw.length > MAX_SYNC_STATE_BYTES) return c.json({ ok: false, error: "payload too large" }, 413);
   const parsed = syncStatePayloadSchema.safeParse(parseJsonSafe(raw));
   if (!parsed.success) return c.json({ ok: false, error: "invalid payload" }, 400);
-  const state = await saveSyncState(c.env.ALBUM_KV, parsed.data.last_message_id);
+  const state = await saveSyncState(c.env.ALBUM_KV, parsed.data.last_message_id, new Date(), parsed.data.failed);
   return c.json({ ok: true, ...state });
+});
+
+/** Jonli holat: D1 ga yoziladi va botdagi jonli xabar fonda yangilanadi. */
+app.post("/internal/sync/progress", async (c) => {
+  if (Number(c.req.header("Content-Length") ?? "0") > MAX_PROGRESS_BYTES) {
+    return c.json({ ok: false, error: "payload too large" }, 413);
+  }
+  const raw = await c.req.text();
+  if (raw.length > MAX_PROGRESS_BYTES) return c.json({ ok: false, error: "payload too large" }, 413);
+  const parsed = progressSchema.safeParse(parseJsonSafe(raw));
+  if (!parsed.success) return c.json({ ok: false, error: "invalid payload" }, 400);
+
+  const deps = makeDeps(c);
+  const status = await saveSyncStatus(deps.db, parsed.data);
+  deps.waitUntil(updateLiveMessage(deps.db, createApi(c.env.BOT_TOKEN), status));
+  return c.json({ ok: true });
 });
 
 /** Remote MCP (Claude Code): Bearer INTERNAL_API_SECRET, stateless Streamable HTTP. */

@@ -11,10 +11,22 @@ const lastMessageIdMap = z
   .record(z.string().regex(/^-?\d{1,20}$/), z.number().int().nonnegative())
   .refine((m) => Object.keys(m).length <= 500, "too many channels");
 
-export const syncStatePayloadSchema = z.object({ last_message_id: lastMessageIdMap });
+/** Yiqilgan postlar: shuncha ishga tushishdan keyin ham o'tmasa ro'yxatdan chiqariladi. */
+export const MAX_FAILED_RUNS = 3;
+export const MAX_FAILED_PER_CHAT = 100;
+
+const messageIds = z.array(z.number().int().positive()).max(100);
+const failedChanges = z.record(z.string().regex(/^-?\d{1,20}$/), z.object({ add: messageIds.optional(), remove: messageIds.optional() }));
+
+export type FailedChanges = z.infer<typeof failedChanges>;
+type FailedMap = Record<string, Record<string, number>>;
+
+export const syncStatePayloadSchema = z.object({ last_message_id: lastMessageIdMap, failed: failedChanges.optional() });
 
 export interface SyncState {
   last_message_id: Record<string, number>;
+  /** chat → { xabar ID: necha marta yiqilgan } */
+  failed?: FailedMap;
   updated_at: string;
 }
 
@@ -33,14 +45,43 @@ export async function getSyncState(kv: KVNamespace): Promise<Record<string, unkn
  * Yangi checkpoint larni mavjud holatga birlashtiradi. Har kanal uchun kattaroq qiymat qoladi —
  * kechikkan/qayta yuborilgan so'rov checkpoint ni orqaga surmaydi.
  */
-export async function saveSyncState(kv: KVNamespace, updates: Record<string, number>, now = new Date()): Promise<SyncState> {
+function mergeFailed(current: unknown, changes: FailedChanges): FailedMap {
+  const result: FailedMap = current && typeof current === "object" ? structuredClone(current as FailedMap) : {};
+  for (const [chat, { add = [], remove = [] }] of Object.entries(changes)) {
+    const list = result[chat] ?? {};
+    for (const id of remove) delete list[id];
+    for (const id of add) {
+      const runs = (list[id] ?? 0) + 1;
+      if (runs >= MAX_FAILED_RUNS) delete list[id];
+      else list[id] = runs;
+    }
+    const kept = Object.entries(list).slice(-MAX_FAILED_PER_CHAT);
+    if (kept.length > 0) result[chat] = Object.fromEntries(kept);
+    else delete result[chat];
+  }
+  return result;
+}
+
+/** GET javobi uchun: chat → xabar ID lar ro'yxati. */
+export function failedIds(failed: unknown): Record<string, number[]> {
+  if (!failed || typeof failed !== "object") return {};
+  return Object.fromEntries(Object.entries(failed as FailedMap).map(([chat, list]) => [chat, Object.keys(list).map(Number)]));
+}
+
+export async function saveSyncState(
+  kv: KVNamespace,
+  updates: Record<string, number>,
+  now = new Date(),
+  changes: FailedChanges = {},
+): Promise<SyncState> {
   const current = await getSyncState(kv);
   const prev = lastMessageIdMap.safeParse(current.last_message_id);
   const merged: Record<string, number> = { ...(prev.success ? prev.data : {}) };
   for (const [chat, id] of Object.entries(updates)) {
     merged[chat] = Math.max(merged[chat] ?? 0, id);
   }
-  const state: SyncState = { last_message_id: merged, updated_at: now.toISOString() };
+  const failed = mergeFailed(current.failed, changes);
+  const state: SyncState = { last_message_id: merged, updated_at: now.toISOString(), ...(Object.keys(failed).length > 0 ? { failed } : {}) };
   await kv.put(SYNC_STATE_KEY, JSON.stringify(state));
   return state;
 }

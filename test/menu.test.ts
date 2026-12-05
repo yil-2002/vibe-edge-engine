@@ -35,7 +35,9 @@ afterEach(() => vi.restoreAllMocks());
 /** Haqiqiy migratsiya bilan in-memory SQLite (drizzle sqlite-proxy). */
 function makeDb() {
   const sqlite = new DatabaseSync(":memory:");
-  const ddl = readFileSync(new URL("../migrations/0000_init.sql", import.meta.url).pathname, "utf8");
+  const ddl = ["0000_init", "0001_sync_status"]
+    .map((name) => readFileSync(new URL(`../migrations/${name}.sql`, import.meta.url).pathname, "utf8"))
+    .join("--> statement-breakpoint");
   for (const stmt of ddl.split("--> statement-breakpoint")) if (stmt.trim()) sqlite.exec(stmt);
   const db = drizzle(
     async (sql, params, method) => {

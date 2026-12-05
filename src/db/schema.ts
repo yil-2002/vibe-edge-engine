@@ -76,3 +76,13 @@ export type RadarItem = typeof radarItems.$inferSelect;
 export type NewRadarItem = typeof radarItems.$inferInsert;
 export type VaultItem = typeof vaultItems.$inferSelect;
 export type NewVaultItem = typeof vaultItems.$inferInsert;
+
+/**
+ * Kanal sinxronizatorining jonli holati (`sync:status`) va jonli xabar manzili (`sync:live`).
+ * KV emas: har bir necha soniyalik yozuv KV bepul limitini (1000 yozuv/kun) tugatadi va
+ * KV o'qishlari 60 s gacha eskirgan bo'lishi mumkin.
+ */
+export const syncKv = sqliteTable("sync_kv", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+});
